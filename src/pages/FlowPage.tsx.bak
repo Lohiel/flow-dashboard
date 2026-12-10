@@ -1,0 +1,832 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Card } from '@/components/Card';
+import { Button } from '@/components/Button';
+import { EmptyState } from '@/components/EmptyState';
+import { ErrorState } from '@/components/ErrorState';
+import { ConfirmDialog } from '@/components/ConfirmDialog';
+import { QuickCloseDialog } from '@/components/QuickCloseDialog';
+import { RecoveryDialog } from '@/components/RecoveryDialog';
+import { ProgressRing } from '@/components/ProgressRing';
+import { StatusDot } from '@/components/StatusDot';
+import { api } from '@/lib/api';
+import { events } from '@/lib/events';
+import { useData } from '@/hooks/useData';
+import { useBreathing } from '@/hooks/useBreathing';
+import { useTimer } from '@/hooks/useTimer';
+import { i18n } from '@/lib/i18n';
+import { readMiniPrefs } from '@/lib/mini-prefs';
+import { elapsedOf, fmtDur, fmtElapsed, fmtHHMM, sumElapsed, todaysEntries } from '@/lib/tracker';
+import type { Session, Trilha } from '@/types';
+import TimerImmersive from '@/components/TimerImmersive';
+
+const PHASE_LABEL: Record<string, string> = {
+  inhale: i18n.breathingInhale,
+  hold: i18n.breathingHold,
+  exhale: i18n.breathingExhale,
+  holdAgain: i18n.breathingHoldAgain,
+};
+
+const RECOVERY_THRESHOLD_MS = 3 * 60 * 60 * 1000;
+
+function trilhaDefault(trilhas: Trilha[]): string {
+  return trilhas[0]?.nome ?? 'Técnica';
+}
+
+function fmtClock(totalSec: number): string {
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+const trilhaCores: Record<string, string> = {
+  Acadêmica: '#7aa2f7',
+  Técnica: '#bb9af7',
+  Mental: '#7dcfff',
+  Física: '#9ece6a',
+  Social: '#e0af68',
+};
+
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+export default function FlowPage({ flowStartTick = 0 }: { flowStartTick?: number }) {
+  // settings
+  const settings = useData(api.getSettings);
+  const flowMinutes = settings.data?.flow_minutes ?? 50;
+
+  // breathing
+  const breathing = useBreathing();
+
+  // micro-task
+  const micro = useData(api.readMicroTask, 10_000);
+  const microRefetch = micro.refetch;
+  const [taskInput, setTaskInput] = useState('');
+  const [taskBusy, setTaskBusy] = useState(false);
+  const [taskError, setTaskError] = useState<string | null>(null);
+
+  // focus timer — SINGLE INSTANCE
+  const timer = useTimer('fd.flowTimer', flowMinutes);
+  const { endsAt, isPaused, remaining, reset: resetTimer } = timer;
+
+  // sessions
+  const [range] = useState(() => ({
+    inicio: new Date(Date.now() - 7 * 86_400_000).toISOString(),
+    fim: new Date(Date.now() + 86_400_000).toISOString(),
+  }));
+  const recentFetcher = useCallback(() => api.listSessions(range.inicio, range.fim), [range.inicio, range.fim]);
+  const recent = useData(recentFetcher, 15_000);
+  const recentRefetch = recent.refetch;
+  const trilhas = useData(api.getTrilhas);
+  const active = useData(api.getActiveSession, 10_000);
+  const activeRefetch = active.refetch;
+
+  const lastStopped = useMemo(() => {
+    const paradas = (recent.data ?? []).filter((s) => s.ended_at !== null);
+    return paradas.length > 0
+      ? paradas.reduce((a, b) => (Date.parse(b.started_at) > Date.parse(a.started_at) ? b : a))
+      : null;
+  }, [recent.data]);
+  const trilhaAtual = lastStopped?.trilha ?? trilhaDefault(trilhas.data ?? []);
+  /** Cor da trilha consultando o backend (trilhas.json); fallback: mapa local. */
+  const corDe = useCallback(
+    (nome: string): string =>
+      trilhas.data?.find((t) => t.nome === nome)?.cor ?? trilhaCores[nome] ?? '#7aa2f7',
+    [trilhas.data],
+  );
+  const [sessBusy, setSessBusy] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Session | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  // fechamento rápido: sessão JÁ encerrada aguardando avaliação opcional
+  const [quickClose, setQuickClose] = useState<Session | null>(null);
+  const [quickBusy, setQuickBusy] = useState(false);
+  // recuperação de sessão ativa órfã (>3h)
+  const [recovery, setRecovery] = useState<Session | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const recoveryCheckedRef = useRef(false);
+  const sessionList = useMemo(() => recent.data ?? [], [recent.data]);
+  const activeSession = active.data ?? null;
+
+  const [nowTs, setNowTs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!activeSession) return;
+    const id = setInterval(() => setNowTs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [activeSession]);
+
+  const startOfToday = useMemo(() => new Date().setHours(0, 0, 0, 0), []);
+  const todays = useMemo(() => todaysEntries(sessionList, startOfToday), [sessionList, startOfToday]);
+  const trackedTodaySecs = useMemo(() => sumElapsed(todays, nowTs), [todays, nowTs]);
+  const focusDone = useMemo(() => todays.filter((s) => s.origem === 'flow' && s.ended_at !== null), [todays]);
+  const focusDoneSecs = useMemo(() => sumElapsed(focusDone, nowTs), [focusDone, nowTs]);
+
+  // Collapsible sections state
+  const [breathingOpen, setBreathingOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [systemOpen, setSystemOpen] = useState(false);
+
+  const startSession = useCallback(
+    (trilha: string, tag: string | null, alvo: string | null, origem: 'flow' | 'manual'): void => {
+      setSessBusy(true);
+      api
+        .startSession(trilha, tag, alvo, origem)
+        .catch((e: unknown) => console.warn('falha ao iniciar sessão:', e))
+        .finally(() => {
+          setSessBusy(false);
+          recentRefetch();
+          activeRefetch();
+        });
+    },
+    [recentRefetch, activeRefetch],
+  );
+
+  const stopSession = useCallback((): void => {
+    setSessBusy(true);
+    api
+      .stopSession()
+      .then((encerrada) => setQuickClose(encerrada))
+      .catch((e: unknown) => console.warn('falha ao encerrar sessão:', e))
+      .finally(() => {
+        setSessBusy(false);
+        recentRefetch();
+        activeRefetch();
+      });
+  }, [recentRefetch, activeRefetch]);
+
+  const quickCloseSave = useCallback(
+    (foco: number | null, flow: number | null, distracoes: number | null, proximoPasso: string | null): void => {
+      if (!quickClose) return;
+      setQuickBusy(true);
+      api
+        .updateSession(quickClose.id, { foco, flow, distracoes, proximo_passo: proximoPasso })
+        .then(() => setQuickClose(null))
+        .catch((e: unknown) => console.warn('falha ao salvar avaliação:', e))
+        .finally(() => {
+          setQuickBusy(false);
+          recentRefetch();
+        });
+    },
+    [quickClose, recentRefetch],
+  );
+
+  const confirmDelete = useCallback((): void => {
+    if (!deleteTarget) return;
+    setDeleteBusy(true);
+    api
+      .deleteSession(deleteTarget.id)
+      .then(() => setDeleteTarget(null))
+      .catch((e: unknown) => console.warn('falha ao excluir sessão:', e))
+      .finally(() => {
+        setDeleteBusy(false);
+        recentRefetch();
+        activeRefetch();
+      });
+  }, [deleteTarget, recentRefetch, activeRefetch]);
+
+  useEffect(() => {
+    if (recoveryCheckedRef.current) return;
+    const s = active.data;
+    if (s === undefined) return;
+    recoveryCheckedRef.current = true;
+    if (s !== null) {
+      const idade = Date.now() - Date.parse(s.started_at);
+      if (!Number.isNaN(idade) && idade > RECOVERY_THRESHOLD_MS) setRecovery(s);
+    }
+  }, [active.data]);
+
+  const recoveryAdjust = useCallback((): void => {
+    if (!recovery) return;
+    setRecoveryBusy(true);
+    api
+      .stopSession()
+      .then((encerrada) => setQuickClose(encerrada))
+      .catch((e: unknown) => console.warn('falha ao encerrar sessão órfã:', e))
+      .finally(() => {
+        setRecoveryBusy(false);
+        setRecovery(null);
+        recentRefetch();
+        activeRefetch();
+      });
+  }, [recovery, recentRefetch, activeRefetch]);
+
+  const recoveryDiscard = useCallback((): void => {
+    if (!recovery) return;
+    setRecoveryBusy(true);
+    api
+      .deleteSession(recovery.id)
+      .catch((e: unknown) => console.warn('falha ao descartar sessão órfã:', e))
+      .finally(() => {
+        setRecoveryBusy(false);
+        setRecovery(null);
+        recentRefetch();
+        activeRefetch();
+      });
+  }, [recovery, recentRefetch, activeRefetch]);
+
+  const startFocus = useCallback((): void => {
+    timer.start();
+    startSession(trilhaAtual, lastStopped?.tag ?? null, micro.data?.trim() || 'Sessão de foco', 'flow');
+    const prefs = readMiniPrefs();
+    if (prefs.enabled && prefs.autoShow) void api.miniTimerShow().catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [micro.data, startSession, trilhaAtual, lastStopped]);
+
+  const stopFocusSession = useCallback((): void => {
+    void (async () => {
+      try {
+        const atual = await api.getActiveSession();
+        if (atual && atual.origem === 'flow') await api.stopSession();
+      } catch (e: unknown) {
+        console.warn('sessão do foco não encerrada:', e);
+      } finally {
+        recentRefetch();
+        activeRefetch();
+      }
+    })();
+  }, [recentRefetch, activeRefetch]);
+
+  const [isImmersive, setIsImmersive] = useState(false);
+  const enterImmersive = useCallback((): void => {
+    setIsImmersive(true);
+    void api.toggleFullscreen().catch(() => {});
+  }, []);
+  const exitImmersive = useCallback((): void => {
+    setIsImmersive(false);
+    void api.toggleFullscreen().catch(() => {});
+  }, []);
+
+  const registeredRef = useRef<number>(0);
+  useEffect(() => {
+    if (endsAt !== null && !isPaused && remaining <= 0) {
+      const stamp = endsAt;
+      if (registeredRef.current === stamp) return;
+      registeredRef.current = stamp;
+      void (async () => {
+        try {
+          const atual = await api.getActiveSession();
+          if (atual && atual.origem === 'flow') {
+            const encerrada = await api.stopSession();
+            setQuickClose(encerrada);
+          }
+        } catch (e: unknown) {
+          console.warn('falha ao encerrar sessão do foco:', e);
+        } finally {
+          resetTimer();
+          recentRefetch();
+          activeRefetch();
+        }
+      })();
+      void api.notify(i18n.timerCompleted, i18n.timerFlowCompleted).catch(() => {});
+    }
+  }, [endsAt, isPaused, remaining, resetTimer, recentRefetch, activeRefetch]);
+
+  useEffect(() => {
+    const op = endsAt === null ? 'stop' : timer.pausedAt !== null ? 'pause' : 'start';
+    void api.timerRemote(op).catch(() => {});
+  }, [endsAt, timer.pausedAt]);
+
+  useEffect(() => {
+    const onRemote = (e: Event): void => {
+      const op = (e as CustomEvent<string>).detail;
+      if (op === 'stop') {
+        if (timer.isRunning || timer.isPaused) timer.stop();
+        recentRefetch();
+        activeRefetch();
+      } else if (op === 'pause') {
+        timer.pause();
+      } else if (op === 'resume') {
+        timer.resume();
+      }
+    };
+    window.addEventListener('fd:timer-remote', onRemote);
+    return () => window.removeEventListener('fd:timer-remote', onRemote);
+  }, [timer, recentRefetch, activeRefetch]);
+
+  const abandon = useCallback((): void => {
+    timer.stop();
+    stopFocusSession();
+  }, [timer, stopFocusSession]);
+
+  useEffect(() => {
+    if (!isImmersive) return;
+    if (endsAt === null || (endsAt !== null && !isPaused && remaining <= 0)) exitImmersive();
+  }, [isImmersive, endsAt, isPaused, remaining, exitImmersive]);
+
+  useEffect(() => {
+    if (flowStartTick > 0) {
+      enterImmersive();
+      startFocus();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flowStartTick]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    events
+      .onMicroTaskChanged(() => microRefetch())
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [microRefetch]);
+
+  const saveTask = (): void => {
+    setTaskBusy(true);
+    setTaskError(null);
+    api
+      .writeMicroTask(taskInput.trim())
+      .then(() => {
+        setTaskInput('');
+        microRefetch();
+      })
+      .catch((e: unknown) => setTaskError(errText(e)))
+      .finally(() => setTaskBusy(false));
+  };
+
+  const [envResetOut, setEnvResetOut] = useState<string | null>(null);
+  const [envResetErr, setEnvResetErr] = useState<string | null>(null);
+  const [envResetBusy, setEnvResetBusy] = useState(false);
+  const [ritualMsg, setRitualMsg] = useState<string | null>(null);
+  const [ritualErr, setRitualErr] = useState<string | null>(null);
+
+  const runEnvReset = (): void => {
+    setEnvResetBusy(true);
+    setEnvResetErr(null);
+    api
+      .runEnvReset()
+      .then(setEnvResetOut)
+      .catch((e: unknown) => setEnvResetErr(errText(e)))
+      .finally(() => setEnvResetBusy(false));
+  };
+
+  const runRitual = (): void => {
+    setRitualErr(null);
+    api
+      .startRitualEntrada()
+      .then(setRitualMsg)
+      .catch((e: unknown) => setRitualErr(errText(e)));
+  };
+
+  if (isImmersive) {
+    return (
+      <TimerImmersive
+        timer={timer}
+        flowMinutes={flowMinutes}
+        microTask={micro.data}
+        onExitImmersive={exitImmersive}
+      />
+    );
+  }
+
+  const isTimerRunning = timer.isRunning;
+  const isTimerPaused = timer.isPaused;
+  const timerFraction = endsAt !== null ? Math.min(1, Math.max(0, remaining / (flowMinutes * 60))) : 0;
+  const timerPct = Math.round(timerFraction * 100);
+
+  return (
+    <div className="mx-auto flex max-w-3xl flex-col gap-4 px-4 pb-6 pt-4">
+      {/* Page Header */}
+      <header className="flex items-center justify-between gap-4">
+        <div>
+          <h1 className="text-[var(--text-2xl)] font-semibold text-[rgb(var(--color-fg-primary))] tracking-tight">
+            {i18n.flowTitle}
+          </h1>
+          <p className="mt-1 text-[var(--text-sm)] text-[rgb(var(--color-fg-secondary))]">
+            {i18n.flowDescription}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <StatusDot
+            status={activeSession ? 'running' : timer.isRunning ? 'running' : timer.isPaused ? 'paused' : 'idle'}
+            size="sm"
+            customLabel={activeSession ? 'Sessão ativa' : timer.isRunning ? 'Foco rodando' : timer.isPaused ? 'Foco pausado' : 'Parado'}
+          />
+        </div>
+      </header>
+
+      {/* PRIMARY ACTION AREA — Idle vs Running */}
+      {(!activeSession && !timer.isRunning && !timer.isPaused) ? (
+        /* ===== IDLE STATE: One clear primary action ===== */
+        <Card variant="elevated" className="bg-[rgb(var(--color-primary-subtle))] border-[rgb(var(--color-primary))]/30">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:gap-4">
+              <div className="flex items-center gap-3 flex-1 min-w-0">
+                <span className="shrink-0 h-12 w-12 rounded-xl bg-[rgb(var(--color-primary))] flex items-center justify-center" aria-hidden="true">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
+                    <polygon points="5 3 19 12 5 21 5 3" />
+                  </svg>
+                </span>
+                <div className="min-w-0">
+                  <h2 className="text-[var(--text-lg)] font-semibold text-[rgb(var(--color-fg-primary))]">
+                    Começar bloco de foco
+                  </h2>
+                  <p className="text-[var(--text-sm)] text-[rgb(var(--color-fg-secondary))]">
+                    {flowMinutes} minutos · Micro-tarefa opcional
+                  </p>
+                </div>
+              </div>
+              {/* Inline micro-task input when idle */}
+              <div className="flex items-center gap-2 w-full sm:w-auto min-w-0">
+                <input
+                  type="text"
+                  value={taskInput}
+                  onChange={(e) => setTaskInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && taskInput.trim() && !taskBusy) saveTask();
+                  }}
+                  maxLength={500}
+                  placeholder="O que vou fazer agora? (opcional)"
+                  aria-label="Micro-tarefa para o próximo bloco"
+                  className="min-w-0 flex-1 rounded-md border border-[rgb(var(--color-border))] bg-[rgb(var(--color-bg-primary))] px-3 py-2 text-[var(--text-sm)] outline-none focus:border-[rgb(var(--color-primary))] focus:ring-2 focus:ring-[rgb(var(--color-primary))]/20"
+                />
+                <Button variant="primary" size="lg" onClick={startFocus} disabled={taskBusy}>
+                  Iniciar foco
+                </Button>
+              </div>
+            </div>
+          </div>
+        </Card>
+      ) : (
+        /* ===== RUNNING STATE: Timer prominent, minimal controls ===== */
+        <>
+          {/* Micro-task display (if set) */}
+          {micro.data && (
+            <div className="flex items-center gap-3 rounded-lg bg-[rgb(var(--color-bg-tertiary))] p-3" role="status" aria-live="polite">
+              <svg className="shrink-0 h-5 w-5 text-[rgb(var(--color-primary))]" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
+                <polyline points="22 4 12 14.01 9 11.01" />
+              </svg>
+              <span className="text-[var(--text-sm)] text-[rgb(var(--color-fg-primary))] truncate flex-1">
+                {micro.data}
+              </span>
+              <Button variant="ghost" size="sm" onClick={() => { setTaskInput(micro.data || ''); microRefetch(); }}>
+                Editar
+              </Button>
+            </div>
+          )}
+
+          {/* Main Timer Card */}
+          <Card variant="elevated" className="bg-[rgb(var(--color-bg-secondary))]">
+            <div className="flex flex-col items-center gap-4 py-2">
+              {/* Progress Ring + Timer */}
+              <div className="relative flex items-center justify-center" role="img" aria-label={`Timer: ${fmtClock(remaining)} restantes, ${timerPct}% concluído`}>
+                <ProgressRing
+                  value={timerFraction}
+                  size={160}
+                  strokeWidth={6}
+                  variant={timerFraction > 0.4 ? 'success' : timerFraction > 0.2 ? 'warning' : 'danger'}
+                  showValue={false}
+                  ariaLabel={`Timer de foco: ${fmtClock(remaining)} restantes`}
+                >
+                  <span className="text-[var(--text-3xl)] font-bold tabular-nums text-[rgb(var(--color-fg-primary))]" aria-live="polite">
+                    {fmtClock(remaining)}
+                  </span>
+                </ProgressRing>
+              </div>
+
+              <p className="text-[var(--text-sm)] text-[rgb(var(--color-fg-secondary))]">
+                {flowMinutes} minutos de foco · {timerPct}% concluído
+              </p>
+
+              {/* Timer Controls — max 3 visible */}
+              <div className="flex flex-wrap justify-center gap-2 mt-2">
+                {!isTimerRunning && !isTimerPaused && (
+                  <Button variant="primary" size="lg" onClick={startFocus}>
+                    Iniciar foco
+                  </Button>
+                )}
+                {isTimerRunning && (
+                  <>
+                    <Button variant="secondary" size="lg" onClick={timer.pause}>
+                      Pausar
+                    </Button>
+                    <Button variant="danger" size="lg" onClick={abandon}>
+                      Abandonar
+                    </Button>
+                  </>
+                )}
+                {isTimerPaused && (
+                  <>
+                    <Button variant="primary" size="lg" onClick={timer.resume}>
+                      Retomar
+                    </Button>
+                    <Button variant="danger" size="lg" onClick={abandon}>
+                      Abandonar
+                    </Button>
+                  </>
+                )}
+                {(isTimerRunning || isTimerPaused) && (
+                  <>
+                    <Button variant="secondary" onClick={enterImmersive}>
+                      Imersivo
+                    </Button>
+                    <Button variant="secondary" onClick={() => void api.miniTimerShow().catch(() => {})}>
+                      Mini timer
+                    </Button>
+                  </>
+                )}
+                {!isTimerRunning && !isTimerPaused && (
+                  <Button variant="secondary" onClick={() => void api.miniTimerShow().catch(() => {})}>
+                    Mini timer
+                  </Button>
+                )}
+              </div>
+            </div>
+          </Card>
+
+          {/* Active Session Tracker (if different from focus timer) */}
+          {activeSession && (
+            <Card title="Sessão ativa no rastreador">
+              <div className="flex flex-col gap-3">
+                <div className="flex items-center gap-3">
+                  <StatusDot status="running" size="md" customLabel="Rodando" />
+                  <div className="flex-1 min-w-0">
+                    <p className="truncate font-medium text-[var(--text-sm)] text-[rgb(var(--color-fg-primary))]">
+                      {activeSession.alvo ?? activeSession.trilha}
+                    </p>
+                    <p className="flex items-center gap-2 text-[var(--text-xs)] text-[rgb(var(--color-fg-secondary))]">
+                      <span
+                        className="rounded px-1.5 py-0.5 text-[var(--text-xs)] font-medium"
+                        style={{ backgroundColor: `${corDe(activeSession.trilha)}22`, color: corDe(activeSession.trilha) }}
+                      >
+                        {activeSession.trilha}
+                      </span>
+                      {activeSession.tag && (
+                        <span className="text-[var(--text-xs)]">{activeSession.tag}</span>
+                      )}
+                      <span className="text-[var(--text-xs)]">início {fmtHHMM(activeSession.started_at)}</span>
+                    </p>
+                  </div>
+                  <span className="shrink-0 tabular-nums text-[var(--text-lg)] font-bold text-[rgb(var(--color-success))]" aria-live="off">
+                    {fmtElapsed(elapsedOf(activeSession, nowTs))}
+                  </span>
+                </div>
+                <Button variant="danger" disabled={sessBusy} onClick={stopSession} className="w-full sm:w-auto">
+                  Parar sessão
+                </Button>
+              </div>
+            </Card>
+          )}
+        </>
+      )}
+
+      {/* Daily Summary */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-1 text-[var(--text-sm)]" aria-live="polite">
+        <span className="flex items-center gap-1.5">
+          <span className="text-[rgb(var(--color-fg-secondary))]">Registrado hoje:</span>
+          <span className="font-semibold tabular-nums text-[rgb(var(--color-fg-primary))]">{fmtDur(trackedTodaySecs)}</span>
+          <span className="text-[rgb(var(--color-fg-secondary))]">· {todays.length} {todays.length === 1 ? 'sessão' : 'sessões'}</span>
+        </span>
+        <span className="text-[rgb(var(--color-fg-secondary))]">·</span>
+        <span className="flex items-center gap-1.5">
+          <span className="text-[rgb(var(--color-fg-secondary))]">Foco concluído:</span>
+          <span className="font-semibold tabular-nums text-[rgb(var(--color-success))]">
+            {focusDone.length} {focusDone.length === 1 ? 'sessão' : 'sessões'}
+            {focusDoneSecs > 0 && ` · ${fmtDur(focusDoneSecs)}`}
+          </span>
+        </span>
+      </div>
+
+      {/* Collapsible Sections */}
+      <div className="flex flex-col gap-3">
+        {/* Breathing — Collapsible */}
+        <Card
+          variant="bordered"
+          title={<>
+            <span>{i18n.breathingSection}</span>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="ml-auto shrink-0"
+              onClick={() => setBreathingOpen(!breathingOpen)}
+              aria-expanded={breathingOpen}
+              aria-controls="breathing-panel"
+            >
+              {breathingOpen ? 'Ocultar' : 'Mostrar'}
+            </Button>
+          </>}
+        >
+          <div id="breathing-panel" className={`overflow-hidden transition-all duration-200 ${breathingOpen ? 'max-h-96 opacity-100' : 'max-h-0 opacity-0 pointer-events-none'}`}>
+            <div className="flex flex-col items-center gap-3 py-2">
+              <div
+                aria-live="polite"
+                className="flex h-24 w-24 items-center justify-center rounded-full border-2 border-[rgb(var(--color-primary))] bg-[rgb(var(--color-primary-subtle))] text-center"
+                style={
+                  breathing.running && !breathing.reducedMotion
+                    ? { transform: `scale(${1 + 0.3 * ((4 - breathing.secondsLeft) / 4)})`, transition: 'transform 1s linear' }
+                    : undefined
+                }
+              >
+                {breathing.phase ? (
+                  <div>
+                    <p className="text-[var(--text-xs)] font-semibold text-[rgb(var(--color-primary))]">{PHASE_LABEL[breathing.phase]}</p>
+                    <p className="text-[var(--text-xl)] font-bold text-[rgb(var(--color-primary))]">{breathing.secondsLeft}</p>
+                  </div>
+                ) : (
+                  <p className="text-[var(--text-xs)] text-[rgb(var(--color-fg-secondary))]">4-4-4-4</p>
+                )}
+              </div>
+              <p className="text-[var(--text-xs)] text-[rgb(var(--color-fg-secondary))]" aria-live="polite">
+                {i18n.breathingCycle} {breathing.cycle}/{breathing.totalCycles}
+              </p>
+              <div className="flex gap-2">
+                {!breathing.running && !breathing.paused && (
+                  <Button variant="primary" onClick={breathing.start}>Iniciar respiração</Button>
+                )}
+                {breathing.running && <Button variant="secondary" onClick={breathing.pause}>Pausar</Button>}
+                {breathing.paused && <Button variant="primary" onClick={breathing.resume}>Retomar</Button>}
+                {(breathing.running || breathing.paused) && <Button variant="secondary" onClick={breathing.stop}>Parar</Button>}
+              </div>
+            </div>
+          </div>
+        </Card>
+
+        {/* History — Collapsible */}
+        <Card
+          variant="bordered"
+          title={<>
+            <span>{i18n.trackerHistoryTitle} ({todays.length})</span>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="ml-auto shrink-0"
+              onClick={() => setHistoryOpen(!historyOpen)}
+              aria-expanded={historyOpen}
+              aria-controls="history-panel"
+            >
+              {historyOpen ? 'Ocultar' : 'Mostrar'}
+            </Button>
+          </>}
+        >
+          <div id="history-panel" className={`overflow-hidden transition-all duration-200 ${historyOpen ? 'max-h-96 opacity-100' : 'max-h-0 opacity-0 pointer-events-none'}`}>
+            {todays.length === 0 ? (
+              <EmptyState
+                icon="⏱"
+                message={i18n.trackerHistoryEmpty}
+                hint={i18n.trackerHistoryHint}
+              />
+            ) : (
+              <ul className="flex flex-col divide-y divide-[rgb(var(--color-border))]">
+                {todays.map((s) => {
+                  const running = s.ended_at === null;
+                  const cor = corDe(s.trilha);
+                  return (
+                    <li key={s.id} className="flex items-center gap-2 py-2 text-[var(--text-sm)]">
+                      {running ? (
+                        <StatusDot status="running" size="sm" showLabel={false} />
+                      ) : (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="shrink-0 p-1"
+                          title={`Retomar "${s.alvo ?? s.trilha}"`}
+                          aria-label={`Retomar ${s.alvo ?? s.trilha}`}
+                          disabled={sessBusy}
+                          onClick={() => startSession(s.trilha, s.tag, s.alvo, 'manual')}
+                        >
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden="true">
+                            <polygon points="5 3 19 12 5 21 5 3" />
+                          </svg>
+                        </Button>
+                      )}
+                      <span className="min-w-0 flex-1 truncate" title={s.alvo ?? ''}>
+                        {s.alvo ?? <span className="text-[rgb(var(--color-fg-secondary))]">{s.trilha}</span>}
+                      </span>
+                      <span className="shrink-0 rounded px-1.5 py-0.5 text-[var(--text-xs)] font-medium" style={{ backgroundColor: `${cor}22`, color: cor }}>
+                        {s.trilha}
+                      </span>
+                      {s.tag && <span className="shrink-0 text-[var(--text-xs)] text-[rgb(var(--color-fg-secondary))]">{s.tag}</span>}
+                      <span className="shrink-0 tabular-nums text-[var(--text-xs)] text-[rgb(var(--color-fg-secondary))]">{fmtHHMM(s.started_at)}</span>
+                      <span className={`shrink-0 tabular-nums font-medium ${running ? 'text-[rgb(var(--color-success))]' : 'text-[rgb(var(--color-fg-primary))]'}`}>
+                        {fmtElapsed(elapsedOf(s, nowTs))}
+                      </span>
+                      {!running && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="shrink-0 p-1 text-[rgb(var(--color-danger))] hover:bg-[rgb(var(--color-danger-subtle))]"
+                          title="Excluir sessão"
+                          aria-label={`Excluir ${s.alvo ?? s.trilha}`}
+                          disabled={sessBusy}
+                          onClick={() => setDeleteTarget(s)}
+                        >
+                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                            <line x1="18" y1="6" x2="6" y2="18" />
+                            <line x1="6" y1="6" x2="18" y2="18" />
+                          </svg>
+                        </Button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </Card>
+
+        {/* System Actions — Collapsible */}
+        <Card
+          variant="bordered"
+          title={<>
+            <span>Ambiente</span>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="ml-auto shrink-0"
+              onClick={() => setSystemOpen(!systemOpen)}
+              aria-expanded={systemOpen}
+              aria-controls="system-panel"
+            >
+              {systemOpen ? 'Ocultar' : 'Mostrar'}
+            </Button>
+          </>}
+        >
+          <div id="system-panel" className={`overflow-hidden transition-all duration-200 ${systemOpen ? 'max-h-96 opacity-100' : 'max-h-0 opacity-0 pointer-events-none'}`}>
+            <div className="flex flex-wrap gap-2">
+              <Button variant="secondary" disabled={envResetBusy} onClick={runEnvReset}>
+                {envResetBusy ? 'Executando…' : i18n.prepareEnvironment}
+              </Button>
+              <Button variant="secondary" onClick={runRitual}>
+                {i18n.entryRitual}
+              </Button>
+            </div>
+            {ritualMsg && <p className="mt-3 text-[var(--text-sm)] text-[rgb(var(--color-success))]" role="status">{ritualMsg}</p>}
+            {ritualErr && <div className="mt-3"><ErrorState message={ritualErr} /></div>}
+            {envResetErr && <div className="mt-3"><ErrorState message={envResetErr} /></div>}
+            {envResetOut !== null && (
+              <pre className="mt-3 max-h-48 overflow-auto rounded-md bg-[rgb(var(--color-bg-primary))] p-2 font-mono text-[var(--text-xs)] text-[rgb(var(--color-fg-secondary))]">
+                {envResetOut}
+              </pre>
+            )}
+          </div>
+        </Card>
+      </div>
+
+      {/* Micro-task Input (when not idle) */}
+      {(activeSession || timer.isRunning || timer.isPaused) && (
+        <Card title={i18n.microtaskSection} variant="bordered">
+          <div className="flex flex-col gap-3">
+            {micro.data ? (
+              <p className="rounded-md bg-[rgb(var(--color-bg-tertiary))] px-3 py-2 text-[var(--text-sm)]" aria-live="polite">
+                {micro.data}
+              </p>
+            ) : (
+              <EmptyState
+                icon="🎯"
+                message="Nenhuma micro-tarefa definida"
+                hint="Defina a menor ação concreta do próximo bloco de foco."
+              />
+            )}
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={taskInput}
+                onChange={(e) => setTaskInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && taskInput.trim() && !taskBusy) saveTask();
+                }}
+                maxLength={500}
+                placeholder="Nova micro-tarefa…"
+                aria-label="Nova micro-tarefa"
+                className="min-w-0 flex-1 rounded-md border border-[rgb(var(--color-border))] bg-[rgb(var(--color-bg-primary))] px-3 py-2 text-[var(--text-sm)] outline-none focus:border-[rgb(var(--color-primary))] focus:ring-2 focus:ring-[rgb(var(--color-primary))]/20"
+              />
+              <Button variant="primary" disabled={!taskInput.trim() || taskBusy} onClick={saveTask}>
+                Salvar
+              </Button>
+            </div>
+            {taskError && <ErrorState message={taskError} />}
+          </div>
+        </Card>
+      )}
+
+      {/* Dialogs */}
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title={i18n.trackerDeleteTitle}
+        message={`${i18n.trackerDeleteMsg}${deleteTarget ? `\n"${deleteTarget.alvo ?? deleteTarget.trilha}"` : ''}`}
+        busy={deleteBusy}
+        variant="danger"
+        onConfirm={confirmDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
+      <QuickCloseDialog
+        open={quickClose !== null}
+        session={quickClose}
+        busy={quickBusy}
+        onSave={quickCloseSave}
+        onClose={() => setQuickClose(null)}
+      />
+      <RecoveryDialog
+        open={recovery !== null}
+        session={recovery}
+        busy={recoveryBusy}
+        onKeep={() => setRecovery(null)}
+        onAdjust={recoveryAdjust}
+        onDiscard={recoveryDiscard}
+      />
+    </div>
+  );
+}
